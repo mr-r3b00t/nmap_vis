@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Nmap Graph – Floating Labels</title>
+    <script src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            font-family: Arial, sans-serif;
+            background: #0d1117;
+            color: #c9d1d9;
+            height: 100vh;
+            overflow: hidden;
+        }
+        #controls {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            width: 320px;
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 8px;
+            padding: 16px;
+            box-shadow: 0 8px 32px rgba(0,0,0,0.6);
+            z-index: 10;
+            max-height: 95vh;
+            overflow-y: auto;
+        }
+        #network {
+            width: 100%;
+            height: 100%;
+        }
+        h2 { margin: 0 0 12px; font-size: 1.3rem; color: #58a6ff; }
+        button, input {
+            background: #21262d;
+            color: #c9d1d9;
+            border: 1px solid #30363d;
+            border-radius: 6px;
+            padding: 10px;
+            margin: 8px 0;
+            width: 100%;
+            cursor: pointer;
+        }
+        button:hover { background: #30363d; }
+        .status {
+            margin: 12px 0;
+            padding: 10px;
+            background: #1f2a3a;
+            border-radius: 6px;
+            font-size: 0.95rem;
+        }
+        .legend {
+            margin-top: 20px;
+            font-size: 0.9rem;
+            line-height: 1.6;
+        }
+
+        /* Modal styles */
+        #nodeModal {
+            display: none;
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            width: 600px;
+            max-width: 90%;
+            max-height: 80vh;
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 8px;
+            box-shadow: 0 12px 48px rgba(0,0,0,0.8);
+            z-index: 1000;
+            overflow: hidden;
+        }
+        #modalHeader {
+            padding: 16px;
+            background: #21262d;
+            border-bottom: 1px solid #30363d;
+            position: relative;
+        }
+        #modalTitle {
+            margin: 0;
+            font-size: 1.2rem;
+            color: #58a6ff;
+        }
+        #modalClose {
+            position: absolute;
+            top: 12px;
+            right: 16px;
+            font-size: 24px;
+            cursor: pointer;
+            color: #c9d1d9;
+            width: 30px;
+            height: 30px;
+            text-align: center;
+            line-height: 30px;
+            border-radius: 50%;
+        }
+        #modalClose:hover {
+            background: #30363d;
+        }
+        #modalContent {
+            padding: 20px;
+            overflow-y: auto;
+            max-height: calc(80vh - 70px);
+        }
+        #modalContent h3 {
+            margin: 16px 0 8px;
+            color: #58a6ff;
+        }
+        #modalContent ul {
+            margin: 8px 0;
+            padding-left: 20px;
+        }
+        #modalOverlay {
+            display: none;
+            position: fixed;
+            top: 0; left: 0; right: 0; bottom: 0;
+            background: rgba(0,0,0,0.7);
+            z-index: 999;
+        }
+    </style>
+</head>
+<body>
+    <div id="controls">
+        <h2>Nmap Graph – Floating Labels</h2>
+        <p style="margin:0 0 16px; opacity:0.9;">Labels now float above nodes • node size based only on connections</p>
+
+        <input type="file" id="fileInput" accept=".xml">
+
+        <div class="status" id="status">Ready — upload nmap XML</div>
+
+        <button id="pause-physics">Pause Physics</button>
+        <button id="fit-view">Fit View</button>
+
+        <input type="text" id="search" placeholder="Filter nodes">
+
+        <div class="legend">
+            <strong>Node Types:</strong><br>
+            ● Host (cyan)<br>
+            ● Protocol (mint)<br>
+            ● Port (lime)<br>
+            ● Service (magenta)<br>
+            ● OS (purple)
+        </div>
+    </div>
+
+    <div id="network"></div>
+
+    <!-- Modal -->
+    <div id="modalOverlay"></div>
+    <div id="nodeModal">
+        <div id="modalHeader">
+            <h3 id="modalTitle">Node Details</h3>
+            <div id="modalClose">&times;</div>
+        </div>
+        <div id="modalContent">
+            <!-- Filled dynamically -->
+        </div>
+    </div>
+
+    <script>
+        let network = null;
+        let nodes = new vis.DataSet();
+        let edges = new vis.DataSet();
+        let degreeMap = new Map();
+
+        const container = document.getElementById('network');
+        const statusEl = document.getElementById('status');
+
+        // Modal elements
+        const modal = document.getElementById('nodeModal');
+        const overlay = document.getElementById('modalOverlay');
+        const closeBtn = document.getElementById('modalClose');
+        const modalTitle = document.getElementById('modalTitle');
+        const modalContent = document.getElementById('modalContent');
+
+        function initNetwork() {
+            if (network) network.destroy();
+            nodes.clear();
+            edges.clear();
+            degreeMap.clear();
+
+            network = new vis.Network(container, { nodes, edges }, {
+                physics: {
+                    enabled: true,
+                    forceAtlas2Based: {
+                        gravitationalConstant: -4800,
+                        centralGravity: 0.008,
+                        springLength: 220,
+                        springConstant: 0.028,
+                        damping: 0.52
+                    },
+                    stabilization: false
+                },
+                interaction: {
+                    hover: true,
+                    navigationButtons: true,
+                    zoomView: true,
+                    selectConnectedEdges: false
+                },
+                edges: {
+                    smooth: { type: 'dynamic', roundness: 0.35 },
+                    arrows: { to: { scaleFactor: 0.6 } },
+                    color: { color: '#444c56' }
+                },
+                nodes: {
+                    shape: 'circle',
+                    font: {
+                        color: '#ffffff',
+                        size: 13,
+                        strokeWidth: 4,
+                        strokeColor: '#000000',
+                        multi: true,
+                        vadjust: -45,   // moves label upward (floating above node)
+                        align: 'middle'
+                    },
+                    borderWidth: 4,
+                    scaling: {
+                        label: {
+                            enabled: true,
+                            min: 12,
+                            max: 20
+                        }
+                    }
+                }
+            });
+
+            network.on('click', function(params) {
+                if (params.nodes.length === 1) {
+                    const nodeId = params.nodes[0];
+                    showNodeModal(nodeId);
+                } else {
+                    hideModal();
+                }
+            });
+
+            network.on('click', function(params) {
+                if (params.nodes.length === 0 && params.edges.length === 0) {
+                    hideModal();
+                }
+            });
+        }
+
+        function showNodeModal(nodeId) {
+            const node = nodes.get(nodeId);
+            if (!node) return;
+
+            modalTitle.textContent = `Node: ${node.label || node.id}`;
+
+            let content = `
+                <p><strong>ID:</strong> ${node.id}</p>
+                <p><strong>Label:</strong> ${node.label || '(none)'}</p>
+                <p><strong>Connections:</strong> ${degreeMap.get(nodeId) || 0}</p>
+            `;
+
+            const incoming = network.getConnectedNodes(nodeId, 'from');
+            if (incoming.length > 0) {
+                content += `<h3>Incoming from (${incoming.length})</h3><ul>`;
+                incoming.forEach(id => {
+                    const n = nodes.get(id);
+                    content += `<li>${n.label || n.id}</li>`;
+                });
+                content += `</ul>`;
+            }
+
+            const outgoing = network.getConnectedNodes(nodeId, 'to');
+            if (outgoing.length > 0) {
+                content += `<h3>Outgoing to (${outgoing.length})</h3><ul>`;
+                outgoing.forEach(id => {
+                    const n = nodes.get(id);
+                    content += `<li>${n.label || n.id}</li>`;
+                });
+                content += `</ul>`;
+            }
+
+            modalContent.innerHTML = content;
+            modal.style.display = 'block';
+            overlay.style.display = 'block';
+        }
+
+        function hideModal() {
+            modal.style.display = 'none';
+            overlay.style.display = 'none';
+        }
+
+        closeBtn.onclick = hideModal;
+        overlay.onclick = hideModal;
+
+        initNetwork();
+
+        document.getElementById('fit-view').onclick = () => network.fit({ animation: true });
+
+        let physicsRunning = true;
+        document.getElementById('pause-physics').onclick = () => {
+            physicsRunning = !physicsRunning;
+            network.setOptions({ physics: { enabled: physicsRunning } });
+            document.getElementById('pause-physics').textContent = physicsRunning ? 'Pause Physics' : 'Resume Physics';
+        };
+
+        document.getElementById('search').addEventListener('input', e => {
+            const term = e.target.value.toLowerCase().trim();
+            nodes.forEach(node => {
+                const label = (node.label || '').toLowerCase();
+                nodes.update({ id: node.id, hidden: term && !label.includes(term) });
+            });
+        });
+
+        document.getElementById('fileInput').addEventListener('change', async e => {
+            const file = e.target.files[0];
+            if (!file) return;
+
+            statusEl.textContent = "Loading...";
+            const text = await file.text();
+            const parser = new DOMParser();
+            const xml = parser.parseFromString(text, "text/xml");
+
+            const hosts = xml.getElementsByTagName('host');
+            statusEl.textContent = `Building ${hosts.length} hosts live...`;
+
+            for (let i = 0; i < hosts.length; i++) {
+                await addHost(hosts[i], i + 1, hosts.length);
+                await new Promise(r => setTimeout(r, 200));
+            }
+
+            statusEl.textContent = `Complete — ${nodes.length} nodes`;
+        });
+
+        async function addHost(host, idx, total) {
+            const ip = host.querySelector('address[addrtype="ipv4"]')?.getAttribute('addr') || `host_${idx}`;
+            const hostname = host.querySelector('hostname')?.getAttribute('name') || '';
+            const label = hostname ? `${ip}\n${hostname}` : ip;
+            const hostId = `h_${ip}`;
+
+            nodes.add({
+                id: hostId,
+                label,
+                color: { background: '#00d4ff', border: '#00ffff' },
+                size: 35
+            });
+            degreeMap.set(hostId, 0);
+
+            statusEl.textContent = `Host ${idx}/${total}: ${ip}`;
+
+            await new Promise(r => setTimeout(r, 120));
+
+            const openPorts = host.querySelectorAll('port > state[state="open"]');
+
+            for (const p of openPorts) {
+                const portEl = p.parentElement;
+                const portNum = portEl.getAttribute('portid');
+                const proto = portEl.getAttribute('protocol').toUpperCase();
+
+                const protoId = `proto_${proto}`;
+                if (!nodes.get(protoId)) {
+                    nodes.add({
+                        id: protoId,
+                        label: proto,
+                        color: { background: '#00ffaa', border: '#00ffbb' },
+                        size: 32
+                    });
+                    degreeMap.set(protoId, 0);
+                }
+
+                if (!edges.get().some(e => e.from === hostId && e.to === protoId)) {
+                    edges.add({ from: hostId, to: protoId });
+                    degreeMap.set(hostId, (degreeMap.get(hostId)||0)+1);
+                    degreeMap.set(protoId, (degreeMap.get(protoId)||0)+1);
+                }
+
+                const portId = `port_${portNum}`;
+                if (!nodes.get(portId)) {
+                    nodes.add({
+                        id: portId,
+                        label: portNum,
+                        color: { background: '#aaff00', border: '#bbff00' },
+                        size: 34
+                    });
+                    degreeMap.set(portId, 0);
+
+                    edges.add({ from: protoId, to: portId });
+                    degreeMap.set(protoId, (degreeMap.get(protoId)||0)+1);
+                    degreeMap.set(portId, (degreeMap.get(portId)||0)+1);
+                }
+
+                if (!edges.get().some(e => e.from === hostId && e.to === portId)) {
+                    edges.add({ from: hostId, to: portId, dashes: [3,3] });
+                    degreeMap.set(hostId, (degreeMap.get(hostId)||0)+1);
+                    degreeMap.set(portId, (degreeMap.get(portId)||0)+1);
+                }
+
+                await new Promise(r => setTimeout(r, 60));
+
+                const svc = portEl.querySelector('service');
+                if (svc) {
+                    let name = svc.getAttribute('name') || 'unknown';
+
+                    const svcKey = `${portNum}_${name.toLowerCase().replace(/\W/g, '_')}`;
+                    const svcId = `svc_${svcKey}`;
+
+                    let prod = svc.getAttribute('product') || '';
+                    let ver = svc.getAttribute('version') || '';
+                    let extra = svc.getAttribute('extrainfo') || '';
+                    let banner = [prod, ver, extra].filter(Boolean).join(' • ') || '(various)';
+
+                    if (!nodes.get(svcId)) {
+                        nodes.add({
+                            id: svcId,
+                            label: `${name}\n${banner}`,
+                            color: { background: '#ff3366', border: '#ff4488' },
+                            size: 28,
+                            font: { multi: true }
+                        });
+                        degreeMap.set(svcId, 0);
+                    } else if (!nodes.get(svcId).label.includes('(various)')) {
+                        nodes.update({
+                            id: svcId,
+                            label: `${name}\n(various banners)`
+                        });
+                    }
+
+                    if (!edges.get().some(e => e.from === portId && e.to === svcId)) {
+                        edges.add({ from: portId, to: svcId, dashes: [5,3] });
+                        degreeMap.set(portId, (degreeMap.get(portId)||0)+1);
+                        degreeMap.set(svcId, (degreeMap.get(svcId)||0)+1);
+                    }
+
+                    await new Promise(r => setTimeout(r, 50));
+                }
+            }
+
+            // OS node
+            const osMatches = host.querySelectorAll('os > osmatch');
+            if (osMatches.length > 0) {
+                const bestMatch = osMatches[0];
+                const osName = bestMatch.getAttribute('name') || 'Unknown OS';
+                const accuracy = bestMatch.getAttribute('accuracy') || '';
+
+                const osKey = osName.replace(/\W/g, '_');
+                const osId = `os_${osKey}`;
+
+                const osLabel = osName + (accuracy ? ` (${accuracy}%)` : '');
+
+                if (!nodes.get(osId)) {
+                    nodes.add({
+                        id: osId,
+                        label: osLabel,
+                        color: { background: '#bb86fc', border: '#bb86fc' },
+                        size: 32,
+                        font: { multi: true }
+                    });
+                    degreeMap.set(osId, 0);
+                }
+
+                if (!edges.get().some(e => e.from === hostId && e.to === osId)) {
+                    edges.add({ from: hostId, to: osId, dashes: [2,4] });
+                    degreeMap.set(hostId, (degreeMap.get(hostId)||0)+1);
+                    degreeMap.set(osId, (degreeMap.get(osId)||0)+1);
+                }
+
+                await new Promise(r => setTimeout(r, 80));
+            }
+
+            updateSizes();
+        }
+
+        function updateSizes() {
+            nodes.forEach(n => {
+                const deg = degreeMap.get(n.id) || 0;
+                const sz = Math.min(110, 30 + deg * 4); // pure connection-based size
+                nodes.update({ id: n.id, size: sz });
+            });
+        }
+    </script>
+</body>
+</html>
